@@ -21,11 +21,12 @@ best-effort است — هدف جلوگیری از گم‌شدن کامل کار 
 
 import os
 import json
+import tempfile
 import logging
 
 logger = logging.getLogger(__name__)
 
-from config import BASE_DIR
+from config import BASE_DIR, DOWNLOAD_DIR
 
 SESSIONS_FILE = os.path.join(BASE_DIR, "active_sessions.json")
 
@@ -36,7 +37,7 @@ SESSIONS_FILE = os.path.join(BASE_DIR, "active_sessions.json")
 # ری‌استارت ربات دیگه معنی نداره.
 _PERSISTABLE_KEYS = {
     "files", "waiting", "safe_mode", "zip_only", "password", "pw_fixed", "caption",
-    "start_from", "sent", "retries", "part_files",
+    "incomplete", "start_from", "sent", "retries", "part_files",
 }
 
 
@@ -54,8 +55,9 @@ def load_all() -> dict:
         return {}
     try:
         with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (ValueError, OSError, RecursionError):
         logger.warning("فایل active_sessions.json خراب یا غیرقابل‌خواندنه؛ نادیده گرفته شد.")
         return {}
 
@@ -66,22 +68,26 @@ def save_all(sessions: dict):
     (نوشتن در یک فایل موقت و rename) ذخیره می‌کنه، تا اگه دقیقاً وسط نوشتن
     ربات crash کنه، فایل قبلی خراب نشه (rename در سطح فایل‌سیستم اتمیکه).
     """
+    tmp_path = None
     try:
         data = {uid: _serialize_session(s) for uid, s in sessions.items()}
-        tmp_path = SESSIONS_FILE + ".tmp"
-        # این فایل پسورد آرشیو رو هم نگه می‌داره؛ فقط برای صاحب فایل خوندنیه.
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=os.path.dirname(SESSIONS_FILE),
+                                         prefix="active_sessions.json.") as f:
+            tmp_path = f.name
             json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, SESSIONS_FILE)
+        return True
     except (OSError, TypeError, ValueError):
-        # این تابع صرفاً یک لایه‌ی best-effort برای بازیابی بعد از کرش
-        # است (به docstring بالای فایل مراجعه کن)؛ نباید هیچ‌وقت باعث
-        # کرش خود ربات بشه. علاوه بر خطاهای دیسک/فایل (OSError)، اگه یک
-        # کلید جدید و غیرقابل‌serialize به _PERSISTABLE_KEYS اضافه بشه
-        # (TypeError/ValueError از json.dump)، بازم فقط لاگ می‌کنیم و به
-        # جریان عادی برنامه برمی‌گردیم.
-        logger.exception("ذخیره‌ی active_sessions.json ناموفق بود")
+        logger.error("ذخیره وضعیت ناموفق بود")
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
 
 
 def clear():
@@ -93,41 +99,46 @@ def clear():
         logger.exception("حذف active_sessions.json ناموفق بود")
 
 
-def recover_sessions() -> dict:
-    """
-    در استارت‌آپ صدا زده می‌شه. برای هر session ذخیره‌شده، فایل‌هایی که واقعاً
-    هنوز روی دیسک هستن رو نگه می‌داره و بقیه رو حذف می‌کنه؛ اگه هیچ فایلی از
-    یک session باقی نمونده بود، کل اون session دور ریخته می‌شه (چون چیزی
-    برای ادامه دادن نداره).
+def safe_file(path, directory):
+    """Only regular files immediately inside this bot's configured download directory."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    try:
+        return (not os.path.islink(path) and os.path.isfile(path)
+                and os.path.dirname(os.path.realpath(path)) == os.path.realpath(directory))
+    except (OSError, ValueError):
+        return False
 
-    خروجی: دیکشنری session‌های قابل‌بازیابی، آماده برای جایگزینی مستقیم در
-    _sessions، به‌همراه اطلاعات لازم برای اطلاع‌رسانی به کاربر.
-    """
-    raw = load_all()
+
+def recover_sessions():
     recovered = {}
-
+    raw = load_all()
     for uid, session in raw.items():
-        files = session.get("files", [])
-        existing_files = [f for f in files if os.path.exists(f.get("path", ""))]
-
-        part_files = session.get("part_files", [])
-        existing_parts = [p for p in part_files if os.path.exists(p)] if part_files else []
-
-        if not existing_files and not existing_parts:
-            # هیچ فایلی از این session باقی نمونده؛ چیزی برای بازیابی نیست.
+        if not uid.isdecimal() or not isinstance(session, dict):
             continue
-
-        session["files"] = existing_files
-        if part_files:
-            session["part_files"] = existing_parts
+        session = _serialize_session(session)
+        files = session.get("files", [])
+        parts = session.get("part_files", [])
+        if not isinstance(files, list) or not isinstance(parts, list):
+            continue
+        valid = [f for f in files if isinstance(f, dict) and isinstance(f.get("name"), str)
+                 and safe_file(f.get("path"), DOWNLOAD_DIR)]
+        remaining = [p for p in parts if safe_file(p, DOWNLOAD_DIR)]
+        if parts:
+            # Never renumber a split archive after losing a volume.
+            session["part_files"] = remaining
+            if len(remaining) != len(parts) or not (session.get("safe_mode") or session.get("zip_only")):
+                session["incomplete"] = True
+        elif not valid and not session.get("incomplete"):
+            continue
+        session["files"] = valid
+        retries = session.get("retries", {})
+        session["retries"] = {p: n for p, n in retries.items() if type(n) is int and n >= 0} if isinstance(retries, dict) else {}
+        if not isinstance(session.get("sent", 0), int) or session.get("sent", 0) < 0:
+            session["incomplete"] = True
         recovered[uid] = session
-
-    # فایل رو با نسخه‌ی پاک‌سازی‌شده (بدون session‌های کاملاً ازدست‌رفته)
-    # بازنویسی می‌کنیم تا دفعه‌ی بعد دوباره سعی نکنیم چیزی که وجود نداره رو
-    # بازیابی کنیم.
     if recovered:
         save_all(recovered)
-    else:
+    elif raw:
         clear()
-
     return recovered

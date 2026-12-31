@@ -19,3 +19,15 @@ __pycache__/
 
 # Logs
 *.log
+
+# Local credentials, recovery state and SQLite sidecars
+active_sessions.json*
+*cookies*.txt
+*cookies*.json
+.env.*
+!.env.example
+*.db-wal
+*.db-shm
+*.session-wal
+*.session-shm
+*.rp-*

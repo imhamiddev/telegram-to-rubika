@@ -21,6 +21,7 @@ def _fresh_session_store(base_dir):
         del sys.modules["session_store"]
     import session_store
     importlib.reload(session_store)
+    session_store.DOWNLOAD_DIR = str(base_dir / "downloads")
     session_store.SESSIONS_FILE = os.path.join(str(base_dir), "active_sessions.json")
     return session_store
 

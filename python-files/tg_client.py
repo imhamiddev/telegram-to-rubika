@@ -73,13 +73,17 @@ async def download_large_file(message, original_filename, progress_callback=None
     if pyro_msg is None or pyro_msg.empty:
         raise Exception("پیام پیدا نشد")
 
-    result = await client.download_media(pyro_msg, file_name=save_path, progress=progress)
+    try:
+        result = await client.download_media(pyro_msg, file_name=save_path, progress=progress)
+    except BaseException:
+        cleanup(save_path, save_path + ".temp")
+        raise
 
     if is_cancelled and is_cancelled():
-        cleanup(save_path, result if isinstance(result, str) else None)
+        cleanup(save_path, save_path + ".temp")
         raise asyncio.CancelledError()
     if not result:
-        cleanup(save_path)
+        cleanup(save_path, save_path + ".temp")
         raise Exception("دانلود ناموفق بود")
 
     return result if isinstance(result, str) else save_path

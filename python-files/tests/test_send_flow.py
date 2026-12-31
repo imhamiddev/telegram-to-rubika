@@ -30,6 +30,7 @@ def env(tmp_path, monkeypatch):
     dl = tmp_path / "dl"
     dl.mkdir()
     monkeypatch.setattr(tb, "DOWNLOAD_DIR", str(dl) + "/")
+    monkeypatch.setattr(session_store, "DOWNLOAD_DIR", str(dl))
     monkeypatch.setattr(session_store, "SESSIONS_FILE", str(tmp_path / "active.json"))
     monkeypatch.setattr(tb, "smart_delay", lambda mb: 0)
     monkeypatch.setattr(tb, "MAX_AUTO_RETRY", 1)

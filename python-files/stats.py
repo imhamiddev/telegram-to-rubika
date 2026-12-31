@@ -1,3 +1,4 @@
+import threading
 import sqlite3
 import os
 import time
@@ -20,6 +21,7 @@ _con.execute("PRAGMA journal_mode=WAL")
 _con.execute("PRAGMA synchronous=NORMAL")
 
 _db_initialized = False
+_db_lock = threading.RLock()
 
 def init_db():
     """
@@ -32,7 +34,7 @@ def init_db():
     هنگام نیاز واقعی (lazy) انجام می‌شه.
     """
     global _db_initialized
-    with _con:
+    with _db_lock, _con:
         _con.execute("""
             CREATE TABLE IF NOT EXISTS events (
                 id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,7 +70,7 @@ def log_download(size_mb: float):
     """دانلود فایل از تلگرام"""
     _ensure_db()
     try:
-        with _con:
+        with _db_lock, _con:
             _con.execute("INSERT INTO events (ts, event, size_mb) VALUES (?, 'download', ?)",
                          (time.time(), size_mb))
     except sqlite3.Error:
@@ -78,7 +80,7 @@ def log_send(size_mb: float):
     """ارسال فایل به روبیکا"""
     _ensure_db()
     try:
-        with _con:
+        with _db_lock, _con:
             _con.execute("INSERT INTO events (ts, event, size_mb) VALUES (?, 'send', ?)",
                          (time.time(), size_mb))
     except sqlite3.Error:
@@ -88,7 +90,7 @@ def log_archive(size_mb: float, parts: int = 1):
     """ساخت آرشیو 7z یا زیپ"""
     _ensure_db()
     try:
-        with _con:
+        with _db_lock, _con:
             _con.execute("INSERT INTO events (ts, event, size_mb, count) VALUES (?, 'archive', ?, ?)",
                          (time.time(), size_mb, parts))
     except sqlite3.Error:
@@ -117,6 +119,11 @@ def _since(days: int) -> float:
     return time.time() - days * 86400
 
 def get_stats(days: int) -> dict:
+    with _db_lock:
+        return _read_stats(days)
+
+
+def _read_stats(days: int) -> dict:
     _ensure_db()
     since = _since(days)
 

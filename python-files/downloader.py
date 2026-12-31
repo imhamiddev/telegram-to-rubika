@@ -20,6 +20,7 @@ import shutil
 import secrets
 import asyncio
 import logging
+import signal
 import importlib.util
 from urllib.parse import urlparse
 
@@ -175,10 +176,49 @@ def _ytdlp_common_args() -> list:
     )
 
 
+IDLE_SECONDS = 15 * 60
+
+
+async def _output_lines(proc, paths, cancel_check):
+    # A long merge or a slow connection is fine while the output changes.
+    last = time.monotonic()
+    snapshot = None
+    while True:
+        if cancel_check and cancel_check():
+            raise asyncio.CancelledError()
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(), 2)
+        except asyncio.TimeoutError:
+            try:
+                state = {}
+                for path in paths():
+                    stat = os.stat(path)
+                    state[path] = (stat.st_size, stat.st_mtime_ns)
+            except FileNotFoundError:
+                continue  # rename during merge
+            if state != snapshot:
+                snapshot, last = state, time.monotonic()
+            elif time.monotonic() - last >= IDLE_SECONDS:
+                raise DownloadUserError("دانلود به دلیل توقف طولانی پیشرفت متوقف شد.")
+        else:
+            if not line:
+                return
+            last = time.monotonic()
+            yield line
+
+
+async def _stop(proc):
+    _kill(proc)
+    await proc.communicate()
+
+
 def _kill(proc):
     try:
         if proc and proc.returncode is None:
-            proc.kill()
+            if os.name == "posix" and os.getpgid(proc.pid) == proc.pid:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
     except ProcessLookupError:
         pass
     except Exception:
@@ -205,11 +245,14 @@ async def _kill_if_oversized(proc, save_path: str, max_bytes: int, stop_event: a
     اگه progress_cb داده بشه، هر چند ثانیه حجم فعلی رو گزارش می‌ده.
     """
     last_report = 0.0
+    last_size, last_change = -1, time.monotonic()
     try:
         while not stop_event.is_set():
             await asyncio.sleep(0.2)
             size = os.path.getsize(save_path) if os.path.exists(save_path) else 0
-            if size > max_bytes or (cancel_check and cancel_check()):
+            if size != last_size:
+                last_size, last_change = size, time.monotonic()
+            if time.monotonic() - last_change >= IDLE_SECONDS or size > max_bytes or (cancel_check and cancel_check()):
                 _kill(proc)
                 return
             now = time.monotonic()
@@ -226,7 +269,7 @@ async def _kill_if_oversized(proc, save_path: str, max_bytes: int, stop_event: a
 async def download_direct_link(uid: str, url: str, progress_cb=None, cancel_check=None) -> str:
     raw_name = urlparse(url).path.split("/")[-1] or f"file_{uid}"
     filename = _safe_filename(raw_name)[:100]
-    save_path = os.path.join(DOWNLOAD_DIR, f"link_{uid}_{filename}")
+    save_path = os.path.join(DOWNLOAD_DIR, f"link_{uid}_{secrets.token_hex(8)}_{filename}")
     max_bytes = MAX_SIZE_MB * 1024 * 1024
 
     ensure_free_space()
@@ -236,7 +279,7 @@ async def download_direct_link(uid: str, url: str, progress_cb=None, cancel_chec
         "wget", "-q", "-O", save_path,
         "--timeout=30", "--tries=3", "--",
         url,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=(os.name == "posix"),
     )
 
     stop_event = asyncio.Event()
@@ -247,12 +290,13 @@ async def download_direct_link(uid: str, url: str, progress_cb=None, cancel_chec
         _, stderr = await proc.communicate()
     except BaseException:
         # لغو شدن تسک یا هر خطای دیگه: پروسه‌ی wget رو یتیم نذار
-        _kill(proc)
+        await _stop(proc)
         _remove_quietly(save_path)
         raise
     finally:
         stop_event.set()
         watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
     cancelled = bool(cancel_check and cancel_check())
     oversized = os.path.exists(save_path) and os.path.getsize(save_path) > max_bytes
@@ -284,15 +328,15 @@ async def get_video_info(url: str) -> dict:
     proc = await asyncio.create_subprocess_exec(
         *_ytdlp_common_args(), "--dump-json", "--no-playlist", "--", url,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=(os.name == "posix"),
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
     except asyncio.TimeoutError:
-        _kill(proc)
+        await _stop(proc)
         raise DownloadUserError("زمان بررسی لینک تموم شد (۲ دقیقه).")
     except BaseException:
-        _kill(proc)
+        await _stop(proc)
         raise
 
     if proc.returncode != 0:
@@ -407,20 +451,19 @@ async def download_video_from_page(
     # stderr رو با stdout ادغام می‌کنیم؛ وگرنه اگه yt-dlp زیاد روی stderr بنویسه
     # و کسی نخونتش، بافر پایپ پر می‌شه و پروسه قفل می‌کنه (deadlock).
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=(os.name == "posix"),
     )
 
     final_path = None
     tail = []
     last_report = 0.0
     try:
-        async for raw in proc.stdout:
+        async for raw in _output_lines(proc, lambda: _tag_files(tag), cancel_check):
             line = raw.decode(errors="replace").strip()
             if not line:
                 continue
             if cancel_check and cancel_check():
-                _kill(proc)
-                break
+                raise asyncio.CancelledError()
             if line.startswith("PGR|"):
                 now = time.monotonic()
                 if progress_cb and now - last_report >= PROGRESS_INTERVAL:
@@ -431,14 +474,14 @@ async def download_video_from_page(
                     except Exception:
                         pass
                 continue
-            if os.path.isabs(line) and os.path.isfile(line):
+            if line in _tag_files(tag) and os.path.isfile(line) and not os.path.islink(line):
                 final_path = line     # خروجی --print after_move:filepath
             else:
                 tail.append(line)
                 tail = tail[-8:]
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), IDLE_SECONDS)
     except BaseException:
-        _kill(proc)
+        await _stop(proc)
         for p in _tag_files(tag):
             _remove_quietly(p)
         raise
@@ -458,7 +501,7 @@ async def download_video_from_page(
 
     if not final_path or not os.path.exists(final_path):
         # fallback: جدیدترین خروجی کامل با همین tag (بدون فایل‌های موقت)
-        files = [p for p in _tag_files(tag) if not p.endswith((".part", ".ytdl", ".temp"))]
+        files = [p for p in _tag_files(tag) if os.path.isfile(p) and not os.path.islink(p) and not p.endswith((".part", ".ytdl", ".temp"))]
         if not files:
             raise Exception("فایل دانلود‌شده پیدا نشد!")
         final_path = max(files, key=os.path.getmtime)
@@ -484,7 +527,7 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
 
     job = f"{uid}_{secrets.token_hex(3)}"
     out_dir = os.path.join(DOWNLOAD_DIR, f".gdl_{job}")
-    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(out_dir, mode=0o700)
 
     cmd = GALLERY_CMD + [
         "-D", out_dir,
@@ -493,21 +536,24 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
         "--retries", "3", "--http-timeout", "30",
     ] + _proxy_args() + _cookies_args() + ["--", url]
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=(os.name == "posix"),
+        )
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
 
     listed = []   # مسیرهایی که gallery-dl چاپ کرده (به ترتیب دانلود)
     tail = []
     last_report = 0.0
     try:
-        async for raw in proc.stdout:
+        async for raw in _output_lines(proc, lambda: glob.glob(os.path.join(glob.escape(out_dir), "*")), cancel_check):
             line = raw.decode(errors="replace").strip()
             if not line:
                 continue
             if cancel_check and cancel_check():
-                _kill(proc)
-                break
+                raise asyncio.CancelledError()
             if line.startswith(out_dir):
                 listed.append(line)
                 now = time.monotonic()
@@ -520,9 +566,9 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
             elif not line.startswith("#"):
                 tail.append(line)
                 tail = tail[-6:]
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), IDLE_SECONDS)
     except BaseException:
-        _kill(proc)
+        await _stop(proc)
         shutil.rmtree(out_dir, ignore_errors=True)
         raise
 
@@ -533,9 +579,9 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
     # ترتیب چاپ‌شده + هر فایل دیگه‌ای که توی پوشه مونده
     on_disk = sorted(
         p for p in glob.glob(os.path.join(glob.escape(out_dir), "*"))
-        if os.path.isfile(p) and not p.endswith((".part", ".tmp"))
+        if os.path.isfile(p) and not os.path.islink(p) and not p.endswith((".part", ".tmp"))
     )
-    ordered = [p for p in listed if os.path.isfile(p)]
+    ordered = [p for p in dict.fromkeys(listed) if p in on_disk]
     ordered += [p for p in on_disk if p not in ordered]
 
     if not ordered:
@@ -545,10 +591,15 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
 
     # انتقال به DOWNLOAD_DIR با اسم یکتا و حذف پوشه‌ی موقت
     results = []
-    for idx, p in enumerate(ordered, 1):
-        ext = os.path.splitext(p)[1].lower() or ".bin"
-        dest = os.path.join(DOWNLOAD_DIR, f"gdl_{job}_{idx:02d}{ext}")
-        shutil.move(p, dest)
-        results.append(dest)
-    shutil.rmtree(out_dir, ignore_errors=True)
-    return results
+    try:
+        for idx, p in enumerate(ordered, 1):
+            ext = os.path.splitext(p)[1].lower() or ".bin"
+            dest = os.path.join(DOWNLOAD_DIR, f"gdl_{job}_{idx:02d}{ext}")
+            shutil.move(p, dest)
+            results.append(dest)
+        return results
+    except BaseException:
+        _remove_quietly(*results)
+        raise
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
