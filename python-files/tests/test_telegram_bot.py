@@ -1,9 +1,4 @@
-"""
-تست‌های telegram_bot.py — فقط توابع خالص و بدون نیاز به شبکه‌ی واقعی تلگرام
-(handlerهای async که مستقیم به API تلگرام وصل می‌شن خارج از این تست‌هان،
-چون تست‌شون بدون mock سنگین از کل Update/Context ارزش کمی داره و شکننده
-می‌شه؛ در عوض منطق خالصی که این handlerها روش تکیه می‌کنن این‌جا تست شده).
-"""
+"""Test bot helpers without Telegram network access."""
 import os
 import sys
 
@@ -12,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import telegram_bot
 
 
-# ─── is_allowed ─────────────────────────────────────────────────
+# is_allowed
 
 def test_is_allowed_correct_user(monkeypatch):
     monkeypatch.setattr(telegram_bot, "ALLOWED_USER_ID", 12345)
@@ -25,16 +20,13 @@ def test_is_allowed_wrong_user(monkeypatch):
 
 
 def test_is_allowed_fails_closed_when_unconfigured(monkeypatch):
-    """
-    اگه ALLOWED_USER_ID تنظیم نشده باشه (۰)، دسترسی باید برای همه رد بشه
-    (fail-closed)، نه این‌که به‌اشتباه برای همه باز بمونه.
-    """
+    """Deny access when the allowed user is unset."""
     monkeypatch.setattr(telegram_bot, "ALLOWED_USER_ID", 0)
     assert telegram_bot.is_allowed(0) is False
     assert telegram_bot.is_allowed(12345) is False
 
 
-# ─── smart_delay ────────────────────────────────────────────────
+# smart_delay
 
 def test_smart_delay_thresholds():
     assert telegram_bot.smart_delay(5) == 10
@@ -47,7 +39,7 @@ def test_smart_delay_thresholds():
     assert telegram_bot.smart_delay(5000) == 120
 
 
-# ─── short_name ─────────────────────────────────────────────────
+# short_name
 
 def test_short_name_truncates_long_names():
     assert telegram_bot.short_name("a" * 20, n=15) == "a" * 15 + "..."
@@ -62,7 +54,7 @@ def test_short_name_exact_boundary_not_truncated():
     assert telegram_bot.short_name(name, n=15) == name
 
 
-# ─── bar ────────────────────────────────────────────────────────
+# bar
 
 def test_bar_zero_percent():
     assert telegram_bot.bar(0, width=10) == "░" * 10
@@ -76,11 +68,11 @@ def test_bar_half_percent():
     assert telegram_bot.bar(50, width=10) == "█" * 5 + "░" * 5
 
 
-# ─── get_shamsi ─────────────────────────────────────────────────
+# get_shamsi
 
 def test_get_shamsi_format():
     result = telegram_bot.get_shamsi()
-    # فرمت مورد انتظار: YYYY/MM/DD - HH:MM
+    # Expected format: YYYY/MM/DD - HH:MM.
     parts = result.split(" - ")
     assert len(parts) == 2
     date_part, time_part = parts
@@ -88,7 +80,7 @@ def test_get_shamsi_format():
     assert len(time_part.split(":")) == 2
 
 
-# ─── safe_error_text ────────────────────────────────────────────
+# safe_error_text
 
 def test_safe_error_text_includes_prefix_and_generic_message():
     result = telegram_bot.safe_error_text("❌ خطا در دانلود.", Exception("internal path /etc/secret"))
@@ -97,16 +89,13 @@ def test_safe_error_text_includes_prefix_and_generic_message():
 
 
 def test_safe_error_text_does_not_leak_exception_details_to_user():
-    """
-    جزئیات داخلی exception (که ممکنه مسیر فایل سرور یا اطلاعات حساس داشته
-    باشه) نباید در متن نمایش داده‌شده به کاربر ظاهر بشه؛ فقط لاگ می‌شه.
-    """
+    """Keep sensitive error details out of replies."""
     secret_detail = "/home/secret_user/very_specific_internal_path"
     result = telegram_bot.safe_error_text("❌ خطا.", Exception(secret_detail))
     assert secret_detail not in result
 
 
-# ─── files_summary ──────────────────────────────────────────────
+# files_summary
 
 def test_files_summary_computes_total_size(tmp_path):
     f1 = tmp_path / "a.mp4"
@@ -144,7 +133,7 @@ def test_files_summary_empty_list():
     assert total_mb == 0.0
 
 
-# ─── find_sevenzip_bin ──────────────────────────────────────────
+# find_sevenzip_bin
 
 def test_find_sevenzip_bin_returns_none_when_not_found(monkeypatch):
     monkeypatch.setattr(telegram_bot, "_SEVENZIP_CANDIDATES", ["/definitely/not/a/real/path/7za"])
@@ -169,7 +158,7 @@ def test_find_sevenzip_bin_finds_via_path_lookup(tmp_path, monkeypatch):
     assert found == str(fake_bin)
 
 
-# ─── create_7z error handling ───────────────────────────────────
+# create_7z error handling
 
 def test_create_7z_raises_clear_error_when_binary_missing(monkeypatch):
     monkeypatch.setattr(telegram_bot, "SEVENZIP_BIN", None)

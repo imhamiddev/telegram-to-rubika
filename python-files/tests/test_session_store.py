@@ -1,6 +1,4 @@
-"""
-تست‌های session_store.py — ذخیره/بازیابی متادیتای session روی دیسک.
-"""
+"""Test transfer metadata storage and recovery."""
 import os
 import sys
 import importlib
@@ -9,11 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _fresh_session_store(base_dir):
-    """
-    یک نسخه‌ی تازه از ماژول session_store رو با BASE_DIR اشاره‌شده به
-    base_dir بارگذاری می‌کنه، تا هر تست فایل JSON مستقل خودش رو داشته باشه
-    (بدون تداخل با تست‌های دیگه یا فایل واقعی پروژه).
-    """
+    """Load the session store with isolated paths."""
     import config
     config.BASE_DIR = str(base_dir)
 
@@ -37,11 +31,7 @@ def test_save_and_load_roundtrip(tmp_path):
 
 
 def test_non_persistable_keys_are_dropped(tmp_path):
-    """
-    کلیدهایی مثل pending_forwards (شیء Message تلگرام) و collecting_forwards
-    نباید در فایل ذخیره‌شده حضور داشته باشن، چون قابل serialize نیستن یا
-    بعد از ری‌استارت دیگه معنی ندارن.
-    """
+    """Exclude transient state from the recovery file."""
     store = _fresh_session_store(tmp_path)
     sessions = {
         "222": {
@@ -98,7 +88,7 @@ def test_recover_sessions_keeps_only_existing_files(tmp_path):
         }
     })
 
-    # فایل دوم رو "پاک" می‌کنیم (شبیه‌سازی ارسال موفق قبل از کرش)
+    # Simulate a file sent successfully before the restart.
     os.remove(f2)
 
     recovered = store.recover_sessions()
@@ -116,11 +106,10 @@ def test_recover_sessions_drops_session_with_no_remaining_files(tmp_path):
         f.write(b"data")
 
     store.save_all({"444": {"files": [{"path": f1, "name": "gone.mp4"}], "waiting": False}})
-    os.remove(f1)  # هیچ فایلی از این session باقی نمی‌مونه
+    os.remove(f1)
 
     recovered = store.recover_sessions()
     assert recovered == {}
-    # فایل JSON هم باید پاک شده باشه چون چیزی برای بازیابی نمونده
     assert not os.path.exists(store.SESSIONS_FILE)
 
 
@@ -138,28 +127,19 @@ def test_clear_removes_file(tmp_path):
 
 
 def test_save_all_never_raises_on_non_serializable_value(tmp_path):
-    """
-    اگه به هر دلیلی (مثلاً یک باگ آینده) یک مقدار غیرقابل‌serialize داخل
-    یکی از کلیدهای persistable قرار بگیره، save_all نباید کرش کنه؛ چون
-    این یک لایه‌ی best-effort است و نباید جریان اصلی ربات رو مختل کنه.
-    """
+    """Handle unserializable session data without raising."""
     store = _fresh_session_store(tmp_path)
 
     class NotSerializable:
         pass
 
-    # "files" یکی از کلیدهای persistable هست؛ مقداری غیرقابل‌json می‌ذاریم
     sessions = {"1": {"files": NotSerializable(), "waiting": False}}
-    store.save_all(sessions)  # نباید هیچ Exception ای بالا بیاد
-    assert True  # اگه به این خط رسیدیم یعنی کرش نکرده
+    store.save_all(sessions)
+    assert True
 
 
 def test_recover_sessions_with_part_files(tmp_path):
-    """
-    session‌های حالت زیپ/split هم part_files دارن؛ recover_sessions باید
-    این‌ها رو هم مثل files فیلتر کنه (فقط پارت‌های موجود روی دیسک نگه
-    داشته بشن).
-    """
+    """Recover the remaining volumes of an archive."""
     store = _fresh_session_store(tmp_path)
     downloads = tmp_path / "downloads"
     downloads.mkdir()
@@ -178,9 +158,8 @@ def test_recover_sessions_with_part_files(tmp_path):
             "safe_mode": True,
         }
     })
-    # فایل اصلی که آرشیو شده دیگه روی دیسک نیست (چون بعد از ساخت آرشیو پاک می‌شه)
-    # ولی پارت‌ها هنوز هستن.
+    # Only the archive volumes remain on disk.
     recovered = store.recover_sessions()
     assert "555" in recovered
     assert recovered["555"]["part_files"] == [part1, part2]
-    assert recovered["555"]["files"] == []  # orig.mp4 دیگه وجود نداره
+    assert recovered["555"]["files"] == []

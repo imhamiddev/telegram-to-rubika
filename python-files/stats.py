@@ -9,13 +9,7 @@ logger = logging.getLogger(__name__)
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_stats.db")
 
-# ─── اتصال سراسری ────────────────────────────────────────────────
-# به‌جای باز/بستن یک کانکشن جدید در هر فراخوانی (که overhead غیرضروری داره
-# و در نوشتن هم‌زمان می‌تونه به "database is locked" منجر بشه)، یک کانکشن
-# سراسری با WAL mode نگه می‌داریم. WAL اجازه‌ی خواندن هم‌زمان با نوشتن رو
-# می‌ده و شدیداً ریسک قفل‌شدن رو کم می‌کنه.
-# check_same_thread=False چون این کانکشن هم از event loop اصلی (thread اصلی)
-# و هم از executor threadهایی که run_in_executor می‌سازه صدا زده می‌شه.
+# Share one SQLite connection across threads under a lock.
 _con = sqlite3.connect(DB_PATH, check_same_thread=False)
 _con.execute("PRAGMA journal_mode=WAL")
 _con.execute("PRAGMA synchronous=NORMAL")
@@ -24,15 +18,7 @@ _db_initialized = False
 _db_lock = threading.RLock()
 
 def init_db():
-    """
-    جدول و ایندکس‌ها رو در صورت نبود می‌سازه. به‌صورت صریح در ابتدای اجرای
-    برنامه (main.py) صدا زده می‌شه. علاوه بر این، هر تابع log_*/get_stats هم
-    قبل از اولین استفاده‌ی خودش این تابع رو (idempotent) صدا می‌زنه تا اگه
-    این ماژول مستقیم و بدون عبور از main.py استفاده بشه (مثلاً در تست یا
-    اجرای دستی یک اسکریپت دیگه)، باز هم جدول از قبل ساخته شده باشه؛ یعنی
-    دیگه ساخت دیتابیس یک side-effect پنهان در زمان import نیست، بلکه فقط
-    هنگام نیاز واقعی (lazy) انجام می‌شه.
-    """
+    """Create the events table and its index if needed."""
     global _db_initialized
     with _db_lock, _con:
         _con.execute("""
@@ -44,9 +30,7 @@ def init_db():
                 count     INTEGER DEFAULT 1
             )
         """)
-        # ایندکس روی (event, ts) چون رایج‌ترین query دقیقاً همین دو ستون رو
-        # فیلتر می‌کنه؛ بدون این ایندکس با رشد جدول، هر کوئری آمار به یک
-        # full table scan تبدیل می‌شه.
+        # Index event types and time ranges for stats queries.
         _con.execute("""
             CREATE INDEX IF NOT EXISTS idx_events_event_ts
             ON events (event, ts)
@@ -59,15 +43,9 @@ def _ensure_db():
         init_db()
 
 
-# ─── ثبت رویدادها ──────────────────────────────────────────────
-# این توابع sync هستن (برای سازگاری با کدی که همین الان از جاهای مختلف
-# telegram_bot.py صداشون می‌زنه)، ولی چون WAL فعاله و insert روی این جدول
-# کوچیک هست، عملاً میکروثانیه طول می‌کشن و بلاک قابل‌توجهی برای event loop
-# ایجاد نمی‌کنن. برای فراخوانی از کد async و بدون هیچ بلاک شدنی،
-# نسخه‌ی async هر تابع هم در ادامه (log_download_async و ...) اضافه شده.
 
 def log_download(size_mb: float):
-    """دانلود فایل از تلگرام"""
+    """Record a download."""
     _ensure_db()
     try:
         with _db_lock, _con:
@@ -77,7 +55,7 @@ def log_download(size_mb: float):
         logger.exception("ثبت آمار دانلود ناموفق بود")
 
 def log_send(size_mb: float):
-    """ارسال فایل به روبیکا"""
+    """Record a Rubika upload."""
     _ensure_db()
     try:
         with _db_lock, _con:
@@ -87,7 +65,7 @@ def log_send(size_mb: float):
         logger.exception("ثبت آمار ارسال ناموفق بود")
 
 def log_archive(size_mb: float, parts: int = 1):
-    """ساخت آرشیو 7z یا زیپ"""
+    """Record an archive and its volume count."""
     _ensure_db()
     try:
         with _db_lock, _con:
@@ -97,11 +75,7 @@ def log_archive(size_mb: float, parts: int = 1):
         logger.exception("ثبت آمار آرشیو ناموفق بود")
 
 
-# ─── نسخه‌ی async (برای فراخوانی بدون بلاک کردن event loop) ───────
-# این توابع کار I/O سنکرون sqlite رو در یک thread جدا (executor پیش‌فرض
-# asyncio) اجرا می‌کنن تا حتی همون میکروثانیه‌های insert هم event loop
-# اصلی ربات رو بلاک نکنن. استفاده از این نسخه‌ها اختیاریه و به‌مرور زمان
-# می‌تونن جایگزین نسخه‌ی sync در کد فراخوانی‌کننده بشن.
+# Run SQLite calls in the executor for async callers.
 
 async def log_download_async(size_mb: float):
     await asyncio.get_running_loop().run_in_executor(None, log_download, size_mb)
@@ -113,7 +87,6 @@ async def log_archive_async(size_mb: float, parts: int = 1):
     await asyncio.get_running_loop().run_in_executor(None, log_archive, size_mb, parts)
 
 
-# ─── خواندن آمار ───────────────────────────────────────────────
 
 def _since(days: int) -> float:
     return time.time() - days * 86400

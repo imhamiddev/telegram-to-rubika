@@ -1,17 +1,12 @@
-"""
-rubika_bot.py — توابع کمکی مشترک (نام فایل تصادفی، پسورد، پاک‌سازی، کپشن شمسی).
-
-ارسال واقعی فایل‌ها به روبیکا در telegram_bot.do_send انجام می‌شه.
-(صف/Worker و زیپ AESZipFile که قبلاً این‌جا بودن و هیچ‌جا استفاده نمی‌شدن حذف شدن.)
-"""
+"""Shared helpers for captions, filenames, passwords, and cleanup."""
 import os
 import secrets
 import string
 
 import jdatetime
 
-PART_SIZE_MB = 95          # حجم هر پارت
-SPLIT_THRESHOLD_MB = 100   # بالای این تقسیم میشه
+PART_SIZE_MB = 95          # Volume size in MiB.
+SPLIT_THRESHOLD_MB = 100   # Split threshold in MiB.
 
 
 def get_shamsi_caption():
@@ -20,7 +15,7 @@ def get_shamsi_caption():
 
 
 def generate_password(length=14):
-    # فقط حروف و عدد - بدون کاراکتر خاص که ممکنه توی بعضی برنامه‌ها مشکل بده
+    # Use alphanumeric passwords for compatibility.
     chars = string.ascii_letters + string.digits
     return ''.join(secrets.choice(chars) for _ in range(length))
 

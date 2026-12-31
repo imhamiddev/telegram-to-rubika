@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SESSION_PATH = os.path.join(BASE_DIR, "tg_bot_session")
 
-PROGRESS_INTERVAL = 3.0   # حداقل فاصله‌ی دو آپدیت پیشرفت (ثانیه)
+PROGRESS_INTERVAL = 3.0
 
 _pyro_client = None
 
@@ -19,7 +19,7 @@ _pyro_client = None
 async def get_pyro_client():
     global _pyro_client
     if _pyro_client is None:
-        # pyrogram با bot token — بدون محدودیت ۲۰MB دانلود Bot API
+        # Use bot-authenticated MTProto for large files.
         _pyro_client = PyroClient(
             SESSION_PATH,
             api_id=TELEGRAM_API_ID,
@@ -32,13 +32,7 @@ async def get_pyro_client():
 
 
 async def download_large_file(message, original_filename, progress_callback=None, is_cancelled=None):
-    """
-    فایل بزرگ رو با Pyrogram دانلود می‌کنه.
-
-    is_cancelled: تابع بدون آرگومان که اگه True برگردونه، دانلود فوراً (در اولین
-    chunk بعدی) با StopTransmission متوقف و فایل ناقص پاک می‌شه.
-    اگه لغو بشه asyncio.CancelledError پرتاب می‌شه.
-    """
+    """Download a large Telegram file using Pyrogram."""
     client = await get_pyro_client()
     rand_name = random_filename(original_filename)
     save_path = os.path.join(DOWNLOAD_DIR, rand_name)
@@ -46,7 +40,7 @@ async def download_large_file(message, original_filename, progress_callback=None
     last_report = [0.0]
 
     async def progress(current, total):
-        # چک لغو در هر chunk انجام می‌شه، نه فقط وقتی پیام وضعیت آپدیت می‌شه
+        # Check cancellation even between progress updates.
         if is_cancelled and is_cancelled():
             raise StopTransmission()
         if not total:

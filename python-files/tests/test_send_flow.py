@@ -1,8 +1,4 @@
-"""
-تست‌های سناریویی جریان ارسال (do_send): خطا در میانه‌ی راه، ری‌استارت و ادامه،
-آرشیو 7z رمزدار + split، لغو وسط آپلود، و باگ پسورد None.
-rubpy با یک Client جعلی جایگزین می‌شه؛ بقیه‌ی منطق (صف، session_store، 7z) واقعیه.
-"""
+"""Test uploads, retries, archive handling, and cancellation."""
 import os
 import sys
 import shutil
@@ -54,13 +50,13 @@ def _make_files(dl, names):
 
 
 def _restart():
-    """شبیه‌سازی ری‌استارت: حافظه پاک می‌شه، فقط چیزی که روی دیسک ثبت شده برمی‌گرده."""
+    """Simulate a restart by reloading saved sessions."""
     tb._sessions.clear()
     tb._sessions.update(session_store.recover_sessions())
 
 
 async def test_resume_after_failure_and_restart_loses_no_file(env, monkeypatch):
-    """باگ قبلی: بعد از ری‌استارت، فایل وسط صف جا می‌افتاد و پاک می‌شد."""
+    """Resume in order without dropping or duplicating queued files."""
     files = _make_files(env, ["f1.bin", "f2.bin", "f3.bin"])
     tb._sessions["1"] = {"files": list(files), "waiting": False}
 
@@ -84,7 +80,7 @@ async def test_resume_after_failure_and_restart_loses_no_file(env, monkeypatch):
 
     state["fail_f2"] = False
     await tb.do_send("1", False, FakeQuery(), tb._sessions["1"]["files"], "1MB")
-    assert sent == ["f1.bin", "f2.bin", "f3.bin"]          # هیچ فایلی گم یا تکراری نشد
+    assert sent == ["f1.bin", "f2.bin", "f3.bin"]
     assert "1" not in tb._sessions
     assert os.listdir(env) == []
 
@@ -110,21 +106,21 @@ async def test_encrypted_split_archive_resumes_with_right_mode(env, tmp_path, mo
 
     monkeypatch.setattr(tb, "_send_to_rubika", fake_send)
 
-    await tb.do_send("1", True, FakeQuery(), [], "3MB")      # safe+رمز
-    assert not big.exists()                                   # فایل اصلی بعد از آرشیو پاک شده
+    await tb.do_send("1", True, FakeQuery(), [], "3MB")
+    assert not big.exists()
     s = tb._sessions["1"]
     remaining = len(s["part_files"])
-    assert s["sent"] == 1 and remaining >= 2                  # فقط پارت‌های مونده در صف
+    assert s["sent"] == 1 and remaining >= 2
     total_parts = 1 + remaining
 
     _restart()
     state["fail_part2"] = False
-    # کاربر اشتباهاً «معمولی» رو می‌زنه؛ باید همون آرشیو رمزدار ادامه پیدا کنه
+    # Choosing normal mode must resume the original encrypted archive.
     await tb.do_send("1", False, FakeQuery(), [], "3MB")
     assert sorted(os.listdir(delivered)) == [f"bundle_1.7z.{i:03d}" for i in range(1, total_parts + 1)]
 
     first = str(delivered / "bundle_1.7z.001")
-    # اسم فایل‌ها هم رمزنگاری شده (-mhe=on): بدون رمز درست حتی لیست‌گیری شکست می‌خوره
+    # Listing encrypted filenames requires the password.
     bad = subprocess.run([tb.SEVENZIP_BIN, "l", "-pWRONG", first], capture_output=True, text=True)
     assert bad.returncode != 0
     out = tmp_path / "out"
@@ -135,7 +131,7 @@ async def test_encrypted_split_archive_resumes_with_right_mode(env, tmp_path, mo
 
 
 async def test_safe_mode_after_plain_attempt_still_gets_a_password(env, monkeypatch):
-    """باگ قبلی: password=None از تلاش قبلی می‌موند و کپشن «رمز: None» می‌شد."""
+    """Generate a password after a prior unencrypted attempt."""
     files = _make_files(env, ["a.bin"])
     tb._sessions["1"] = {"files": list(files), "waiting": False, "password": None}
     captions = []
@@ -169,10 +165,10 @@ async def test_cancel_interrupts_a_running_upload(env, monkeypatch):
     task = asyncio.create_task(tb.do_send("1", False, q, files, "1MB"))
     await asyncio.wait_for(started.wait(), 5)
     tb._cancel_flags["1"] = True
-    await asyncio.wait_for(task, 5)                  # باید خیلی زودتر از ۶۰ ثانیه تموم بشه
+    await asyncio.wait_for(task, 5)
     assert "لغو شد" in q.texts[-1]
     assert "1" not in tb._sessions
-    assert os.listdir(env) == []                      # فایل‌ها پاک شدن
+    assert os.listdir(env) == []
 
 
 async def test_double_click_does_not_start_two_sends(env, monkeypatch):
@@ -199,20 +195,20 @@ async def test_fixed_archive_password_is_used_but_never_leaked(env, tmp_path, mo
     async def fake_send(uid, path, caption):
         got["caption"] = caption
         shutil.copy(path, tmp_path / os.path.basename(path))
-        # در لحظه‌ی ارسال، فایل session روی دیسک هم نباید رمز رو داشته باشه
+        # Read the saved session while an upload is in progress.
         sess_file = session_store.SESSIONS_FILE
         got["disk"] = open(sess_file, encoding="utf-8").read() if os.path.exists(sess_file) else ""
 
     monkeypatch.setattr(tb, "_send_to_rubika", fake_send)
     await tb.do_send("1", True, FakeQuery(), files, "1MB")
 
-    assert fixed not in got["caption"]                  # توی کپشن روبیکا نیست
-    assert fixed not in got["disk"]                     # توی active_sessions.json هم نیست
+    assert fixed not in got["caption"]
+    assert fixed not in got["disk"]
     assert "password" not in tb._sessions.get("1", {})
     out = tmp_path / "out"
     ok = subprocess.run([tb.SEVENZIP_BIN, "x", f"-p{fixed}", f"-o{out}", str(tmp_path / "bundle_1.7z"), "-y"],
                         capture_output=True, text=True)
-    assert ok.returncode == 0, ok.stdout + ok.stderr    # آرشیو واقعاً با رمز ثابت باز می‌شه
+    assert ok.returncode == 0, ok.stdout + ok.stderr
     assert (out / "a.bin").exists()
 
 
@@ -222,4 +218,4 @@ def test_short_archive_password_is_rejected_at_startup(monkeypatch):
     with pytest.raises(ValueError, match="حداقل 12"):
         importlib.reload(config)
     monkeypatch.delenv("ARCHIVE_PASSWORD")
-    importlib.reload(config)                            # وضعیت ماژول رو به حالت عادی برگردون
+    importlib.reload(config)

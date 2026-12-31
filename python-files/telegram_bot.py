@@ -36,7 +36,7 @@ from downloader import (
     is_gallery_domain,
     is_gallery_first,
 )
-from stats import log_download, log_send, log_archive, format_stats_text  # ← آمار
+from stats import log_download, log_send, log_archive, format_stats_text
 import session_store
 
 logger = logging.getLogger(__name__)
@@ -52,11 +52,7 @@ GENERIC_ERROR_MSG = "❌ یه خطا پیش اومد. لطفاً دوباره ا
 
 
 def safe_error_text(prefix: str, exc: Exception) -> str:
-    """
-    پیام خطا رو لاگ می‌کنه (فقط نوع خطا) ولی به کاربر فقط یه پیام
-    عمومی نشون می‌ده تا مسیر فایل/جزئیات داخلی سرور لو نره.
-    استثنا: DownloadUserError (مثل «حجم زیاد» یا «دیسک پر») که پیامش از قبل امنه.
-    """
+    """Log the error type and return a safe message."""
     if isinstance(exc, DownloadUserError):
         logger.warning("%s %s", prefix, exc)
         return f"{prefix}\n{exc}"
@@ -67,13 +63,13 @@ def safe_error_text(prefix: str, exc: Exception) -> str:
 _sessions       = {}
 _forward_timers = {}
 _link_sessions  = {}
-_cancel_flags   = {}   # کلید uid → لغو فایل/ارسال ؛ کلید "link:<uid>" → لغو دانلود لینک
-_busy           = {}   # uid → تعداد عملیات طولانی در حال اجرا
+_cancel_flags   = {}   # Use separate cancellation flags for links and file jobs.
+_busy           = {}   # Count active jobs per user.
 
 
 @contextmanager
 def busy(uid):
-    """مشخص می‌کنه برای این کاربر یک عملیات طولانی (دانلود/ارسال) در حال اجراست."""
+    """Track a long-running job for a user."""
     _busy[uid] = _busy.get(uid, 0) + 1
     try:
         yield
@@ -92,23 +88,12 @@ def link_cancelled(uid) -> bool:
 
 
 def _persist_sessions():
-    """
-    وضعیت فعلی همه‌ی session‌ها رو روی دیسک ذخیره می‌کنه (فقط متادیتای
-    قابل‌serialize؛ به session_store.py مراجعه کن). این تابع باید بعد از هر
-    تغییری در _sessions که می‌خوایم در برابر ری‌استارت دووم بیاره صدا زده
-    بشه: اضافه/حذف شدن فایل، شروع ارسال، پیشرفت ارسال (start_from)، و غیره.
-    نوشتن روی دیسک ارزون و سریعه (JSON کوچیک)، پس صدا زدنش بعد از هر تغییر
-    مشکلی از نظر کارایی ایجاد نمی‌کنه.
-    """
+    """Persist the recoverable state of all active sessions."""
     return session_store.save_all(_sessions)
 
 
 def is_allowed(user_id: int) -> bool:
-    """
-    فقط ALLOWED_USER_ID اجازه‌ی استفاده از ربات رو داره.
-    اگه ALLOWED_USER_ID تنظیم نشده باشه (۰)، به‌صورت پیش‌فرض دسترسی رد میشه
-    تا ربات به‌اشتباه برای همه باز نمونه.
-    """
+    """Allow only the configured Telegram user."""
     return bool(ALLOWED_USER_ID) and user_id == ALLOWED_USER_ID
 
 
@@ -230,16 +215,12 @@ _SEVENZIP_CANDIDATES = [
     os.path.expanduser("~/.local/bin/7za"),
     "/usr/local/bin/7za",
     "/usr/bin/7za",
-    "7za",   # جستجو در PATH
-    "7z",    # بعضی توزیع‌ها فقط 7z دارن نه 7za
+    "7za",
+    "7z",
 ]
 
 def find_sevenzip_bin():
-    """
-    مسیر باینری 7za/7z رو پیدا می‌کنه: اول SEVENZIP_BIN از .env، بعد چند مسیر
-    رایج نصب، و در نهایت جستجو در PATH سیستم. اگه هیچ‌کدوم پیدا نشه None
-    برمی‌گردونه تا با یه پیام خطای واضح به کاربر گفته بشه (به‌جای کرش خام).
-    """
+    """Find 7-Zip in the configured path or system locations."""
     for candidate in _SEVENZIP_CANDIDATES:
         if not candidate:
             continue
@@ -281,8 +262,7 @@ def create_7z(output_base, password, part_size_mb, *file_paths, stop=None):
     cmd = [SEVENZIP_BIN, "a", "-mx=0", "-bsp0", "-bso0", "-spd"]
 
     if password:
-        # توجه: آرگومان -p روی سیستم‌های چندکاربره در ps دیده می‌شه (برای سرور شخصی مشکلی نیست).
-        # -mhe=on اسم فایل‌های داخل آرشیو رو هم رمزنگاری می‌کنه.
+        # The archive password is visible in the 7z process arguments.
         cmd += [f"-p{password}", "-mhe=on"]
 
     if part_size_mb:
@@ -428,7 +408,7 @@ async def _stop_job(uid, link_only=False):
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/cancel — هر عملیات در حال اجرا رو متوقف و فایل‌های موقت رو پاک می‌کنه."""
+    """Stop the active job and clear its queued files."""
     if not is_allowed(update.effective_user.id):
         await deny_access(update)
         return
@@ -443,7 +423,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/update — yt-dlp و gallery-dl رو به آخرین نسخه می‌رسونه (سایت‌ها مدام تغییر می‌کنن)."""
+    """Update yt-dlp and gallery-dl."""
     if not is_allowed(update.effective_user.id):
         await deny_access(update)
         return
@@ -491,7 +471,7 @@ async def ask_for_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _guard_link_start(uid) -> str:
-    """اگه الان نباید دانلود لینک جدیدی شروع بشه، دلیلش رو برمی‌گردونه."""
+    """Explain why a new link job is currently blocked."""
     session = _sessions.get(uid) or {}
     if session.get("sending") or session.get("part_files") or session.get("incomplete"):
         return "⚠️ یک ارسال/آرشیو در حال انجامه؛ اول اون تموم بشه یا /cancel بزن."
@@ -501,7 +481,7 @@ def _guard_link_start(uid) -> str:
 
 
 async def _register_downloaded(uid, paths, status_msg, header):
-    """فایل‌های دانلودشده رو به session اضافه و خلاصه‌شون رو نشون می‌ده."""
+    """Queue downloaded files and show their summary."""
     if uid not in _sessions:
         _sessions[uid] = {"files": [], "waiting": False}
     _sessions[uid]["waiting"] = False
@@ -550,7 +530,6 @@ async def handle_link_download(uid, url, message, context):
 
     with busy(uid):
         try:
-            # ۱) لینک مستقیم فایل
             if is_direct_link(url):
                 await progress("⬇️ دانلود لینک مستقیم...")
                 try:
@@ -566,7 +545,7 @@ async def handle_link_download(uid, url, message, context):
                 )
                 return
 
-            # ۲) سایت‌های عکس/گالری: اول gallery-dl
+            # Try gallery-dl first for gallery sites.
             if is_gallery_first(url) and gallery_available():
                 try:
                     await try_gallery("🖼 در حال دانلود گالری...")
@@ -576,7 +555,6 @@ async def handle_link_download(uid, url, message, context):
                 except Exception as e:
                     logger.info("gallery-first failed: %s", type(e).__name__)
 
-            # ۳) ویدیو با yt-dlp
             await progress("🔍 در حال پیدا کردن ویدیو...")
             try:
                 info = await get_video_info(url)
@@ -584,7 +562,7 @@ async def handle_link_download(uid, url, message, context):
                 raise
             except Exception as e:
                 logger.warning("get_video_info failed: %s", type(e).__name__)
-                # ۴) fallback: پست عکس‌دار → gallery-dl
+                # Fall back to gallery-dl when appropriate.
                 if gallery_available() and (isinstance(e, NotVideoError) or is_gallery_domain(url)):
                     try:
                         await try_gallery("🖼 ویدیویی پیدا نشد؛ تلاش برای دانلود عکس/گالری...")
@@ -635,7 +613,7 @@ async def handle_ytdlp_quality_callback(uid, format_id, query):
         await query.edit_message_text("❌ session منقضی.")
         return
     if session.get("downloading"):
-        return   # کلیک دوباره روی دکمه → دانلود دوم شروع نشه
+        return
     selected = next((f for f in session.get("ytdlp_formats", []) if f["format_id"] == format_id), None)
     if not selected:
         await query.edit_message_text("❌ گزینه‌ی نامعتبر؛ لینک رو دوباره بفرست.")
@@ -676,7 +654,7 @@ async def handle_ytdlp_quality_callback(uid, format_id, query):
     _link_sessions.pop(uid, None)
 
     file_mb = os.path.getsize(save_path) / (1024 * 1024)
-    if file_mb > MAX_SIZE_MB:          # yt-dlp وقتی حجم رو از قبل نمی‌دونه، سقف رو اعمال نمی‌کنه
+    if file_mb > MAX_SIZE_MB:          # Check the actual size when yt-dlp cannot estimate it.
         cleanup(save_path)
         await query.edit_message_text(f"❌ حجم فایل ({file_mb:.0f}MB) بیشتر از سقف {MAX_SIZE_MB}MB بود؛ حذف شد.")
         return
@@ -706,7 +684,7 @@ async def download_file_with_progress(message, original_filename, context, statu
     file_size_mb = (file.file_size or 0) / (1024*1024)
     file_size_b  = file.file_size or 0
 
-    ensure_free_space(file_size_mb)   # DownloadUserError اگه دیسک کافی نباشه
+    ensure_free_space(file_size_mb)
 
     if file_size_mb > LARGE_FILE_THRESHOLD_MB:
         from tg_client import download_large_file
@@ -727,7 +705,7 @@ async def download_file_with_progress(message, original_filename, context, statu
             message, original_filename, dl_progress,
             is_cancelled=lambda: bool(_cancel_flags.get(uid)),
         )
-        log_download(file_size_mb)  # ← ثبت آمار
+        log_download(file_size_mb)
         return result
 
     rand_name  = random_filename(original_filename)
@@ -758,7 +736,7 @@ async def download_file_with_progress(message, original_filename, context, statu
     try:
         await tg_file.download_to_drive(save_path)
     except BaseException:
-        cleanup(save_path)          # فایل ناقص رو جا نذار
+        cleanup(save_path)
         raise
     finally:
         prog_task.cancel()
@@ -780,12 +758,12 @@ async def download_file_with_progress(message, original_filename, context, statu
     except Exception:
         pass
 
-    log_download(file_size_mb)  # ← ثبت آمار
+    log_download(file_size_mb)
     return save_path
 
 
 async def _process_forward_batch(uid, context):
-    """بعد از پنجره‌ی جمع‌آوری، همه‌ی فایل‌های forward شده رو یکی‌یکی دانلود می‌کنه."""
+    """Collect forwarded messages and download them in order."""
     await asyncio.sleep(FORWARD_COLLECT_SECONDS)
     session = _sessions.get(uid)
     if not session:
@@ -796,7 +774,7 @@ async def _process_forward_batch(uid, context):
     if not pending:
         cleanup_session(uid)
         return
-    pending.sort(key=lambda m: m.message_id)   # ترتیب اصلی پیام‌ها
+    pending.sort(key=lambda m: m.message_id)   # Keep the original message order.
 
     status_msg = await pending[0].reply_text(
         f"⬇️ در حال دانلود {len(pending)} فایل...",
@@ -822,7 +800,7 @@ async def _process_forward_batch(uid, context):
                 entry = {"path": save_path, "name": fname}
                 session["files"].append(entry)
                 downloaded_so_far.append(entry)
-                # ثبت پیشرفت بعد از هر فایل؛ اگه وسط کار کرش کنیم فایل‌های قبلی از دست نمی‌رن.
+                # Save progress after each completed download.
                 _persist_sessions()
                 await react(msg, "✅", big=False)
         except asyncio.CancelledError:
@@ -832,13 +810,13 @@ async def _process_forward_batch(uid, context):
             cleanup_session(uid)
             return
         except Exception as e:
-            # یک فایل خراب نباید فایل‌های سالم قبلی رو از بین ببره؛ ردش می‌کنیم و ادامه می‌دیم.
+            # Keep successful downloads when another file fails.
             logger.warning("دانلود ناموفق بود: %s", type(e).__name__)
             failed.append(short_name(fname))
             await react(msg, "❌", big=False)
 
     if _sessions.get(uid) is not session:
-        return   # وسط کار لغو شده
+        return
 
     files = session["files"]
     if not files:
@@ -864,7 +842,6 @@ async def _forward_task(uid, context):
     except asyncio.CancelledError:
         raise
     except Exception:
-        # بدون این، خطا بی‌صدا گم می‌شد و session تا ری‌استارت گیر می‌کرد.
         logger.error("پردازش فایل‌های forward شده ناموفق بود")
         if _sessions.get(uid, {}).get("files"):
             _persist_sessions()
@@ -903,7 +880,6 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if session and not session.get("waiting", False):
         if session.get("collecting_forwards"):
-            # فایل‌های forward بعدی هم باید همون سقف حجم رو رعایت کنن
             if (file.file_size or 0) / (1024*1024) > MAX_SIZE_MB:
                 await message.reply_text(
                     f"❌ «{short_name(original_filename)}» بزرگ‌تر از {MAX_SIZE_MB}MB بود و نادیده گرفته شد."
@@ -911,8 +887,7 @@ async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             session["pending_forwards"].append(message)
             return
-        # این فایل نادیده گرفته می‌شه چون یک session باز دیگه (مثلاً در حال
-        # ارسال به روبیکا یا منتظر انتخاب "زیپ/معمولی/زیپ+رمز") وجود داره.
+        # Reject new files while a session is waiting for a send decision.
         await message.reply_text(
             "⚠️ یک عملیات دیگه در حال انجامه (مثلاً ارسال به روبیکا یا انتخاب حالت ارسال).\n"
             "این فایل ذخیره نشد — لطفاً منتظر بمون تا عملیات فعلی تموم بشه یا /cancel بزن، "
@@ -971,7 +946,7 @@ async def _append_file(uid, message, original_filename, context, size_str):
             return
 
     session = _sessions.get(uid)
-    if not session:               # وسط دانلود /cancel زده شده
+    if not session:
         cleanup(save_path)
         return
 
@@ -997,12 +972,7 @@ async def _sleep_with_cancel(uid, seconds):
 
 
 async def _send_to_rubika(uid, path, caption):
-    """
-    یک فایل رو با یک کلاینت تازه (برای هر تلاش) به «Saved Messages» روبیکا می‌فرسته.
-    کلاینت تازه یعنی اگه اتصال قبلی خراب شده باشه، تلاش مجدد واقعاً از نو وصل می‌شه.
-    آپلود به‌صورت تسک جدا اجرا می‌شه و هر ثانیه فلگر لغو چک می‌شه تا /cancel
-    وسط آپلود هم کار کنه.
-    """
+    """Open a fresh Rubika client for each upload attempt."""
     async def _upload():
         async with Client(name=RUBIKA_SESSION) as client:
             await client.send_document('me', path, caption=caption)
@@ -1012,7 +982,7 @@ async def _send_to_rubika(uid, path, caption):
         while True:
             done, _ = await asyncio.wait({task}, timeout=1)
             if done:
-                task.result()      # اگه آپلود خطا داشته، همین‌جا پرتاب می‌شه
+                task.result()
                 return
             if _cancel_flags.get(uid):
                 raise asyncio.CancelledError()
@@ -1031,32 +1001,25 @@ def _item_name(item):
 
 
 async def do_send(uid, safe_mode, query, files, total_size, zip_only=False):
-    """
-    صف ارسال: session["files"] (حالت معمولی) یا session["part_files"] (آرشیو 7z).
-    هر آیتمی که با موفقیت ارسال بشه از صف حذف می‌شه؛ پس بعد از خطا یا ری‌استارت
-    فقط همون چیزی که مونده ارسال می‌شه (بدون وابستگی به ایندکس).
-    """
+    """Send or resume the selected file or archive queue."""
     session = _sessions[uid]
     if session.get("incomplete"):
         await query.edit_message_text(INCOMPLETE_TEXT)
         return
     if session.get("sending"):
-        return                      # کلیک دوباره روی دکمه → ارسال دوم شروع نشه
+        return
     _ticket(uid, renew=True)
     session["sending"] = True
     _cancel_flags[uid] = False
 
-    # اگه آرشیو نیمه‌کاره‌ای از قبل هست، همون حالت (رمز/بی‌رمز) رو ادامه بده
+    # Resume with the mode used to create the archive.
     if session.get("part_files"):
         safe_mode = bool(session.get("safe_mode"))
         zip_only  = bool(session.get("zip_only"))
     session["safe_mode"] = safe_mode
     session["zip_only"]  = zip_only
 
-    # منبع رمز، فقط لحظه‌ی ساخت آرشیو تعیین می‌شه و توی session می‌مونه:
-    #   • ARCHIVE_PASSWORD تنظیم باشه → رمز ثابت؛ نه توی session ذخیره می‌شه نه توی کپشن میاد
-    #   • وگرنه → رمز رندوم که توی session (برای ادامه بعد از ری‌استارت) و کپشن هست
-    # اگه آرشیو از قبل ساخته شده، همون روشی که ساخته شده حفظ می‌شه.
+    # Persist only generated passwords so archives can resume after restart.
     if safe_mode and not session.get("part_files"):
         session["pw_fixed"] = bool(ARCHIVE_PASSWORD)
         if session["pw_fixed"]:
@@ -1120,11 +1083,10 @@ async def do_send(uid, safe_mode, query, files, total_size, zip_only=False):
             queued = session.get("part_files") or session["files"]
             if not queued or not all(session_store.safe_file(_item_path(item), DOWNLOAD_DIR) for item in queued):
                 raise DownloadUserError(INCOMPLETE_TEXT if session.get("part_files") else "فایل‌های صف کامل نیستن.")
-            # ── ساخت آرشیو (فقط اگه هنوز ساخته نشده) ──
             if archive_mode and not session.get("part_files"):
                 paths = [f["path"] for f in session["files"]]
                 total_mb = sum(os.path.getsize(p) for p in paths) / (1024*1024)
-                ensure_free_space(total_mb * 1.05)   # آرشیو موقتاً هم‌اندازه‌ی فایل‌هاست
+                ensure_free_space(total_mb * 1.05)   # Allow room for both the archive and original files.
                 est_parts = max(1, math.ceil(total_mb / PART_SIZE_MB)) if total_mb >= SPLIT_THRESHOLD_MB else 1
 
                 await progress(
@@ -1157,7 +1119,6 @@ async def do_send(uid, safe_mode, query, files, total_size, zip_only=False):
 
             total_items = session["sent"] + len(session.get(queue_key) or [])
 
-            # ── حلقه‌ی ارسال ──
             while session.get(queue_key):
                 if _cancel_flags.get(uid):
                     raise asyncio.CancelledError()
@@ -1185,7 +1146,7 @@ async def do_send(uid, safe_mode, query, files, total_size, zip_only=False):
                     retry_count = session["retries"].get(path, 0) + 1
                     session["retries"][path] = retry_count
                     if retry_count >= MAX_AUTO_RETRY:
-                        # صفر می‌کنیم تا اگه کاربر دوباره دکمه رو زد از نو retry بشه
+                        # Reset retries for the next manual send attempt.
                         session["retries"][path] = 0
                         raise Exception(f"{unit} {idx} بعد از {retry_count} بار تلاش ناموفق بود:\n{e}")
                     logger.warning("ارسال %s %s ناموفق (تلاش %s): %s", unit, idx, retry_count, type(e).__name__)
@@ -1197,7 +1158,7 @@ async def do_send(uid, safe_mode, query, files, total_size, zip_only=False):
                     await _sleep_with_cancel(uid, 30)
                     continue
 
-                # موفق: از صف حذف + ثبت روی دیسک (بعد از ری‌استارت دوباره فرستاده نمی‌شه)
+                # Persist the shortened queue before deleting the sent file.
                 log_send(size_mb)
                 session[queue_key].pop(0)
                 session["sent"] += 1
@@ -1278,7 +1239,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await bot_status(update, context)
         return
 
-    # لینک رو از هر جای متن پیدا می‌کنیم؛ حتی بدون زدن دکمه‌ی «دانلود از لینک»
+    # Accept a link anywhere in the message.
     m = _URL_RE.search(text)
     if m:
         if _occupied(uid):
@@ -1347,7 +1308,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parts_pending = session.get("part_files") or []
 
     if parts_pending and action in ("more", "done"):
-        # آرشیو از قبل ساخته شده (مثلاً بعد از ری‌استارت)؛ فقط ارسالِ ادامه معنی داره
+        # Resume the existing archive instead of appending files.
         await query.edit_message_text(
             f"📦 آرشیو آماده‌ی ارسال: {len(parts_pending)} پارت باقی مونده.\n\nادامه بدم؟",
             reply_markup=send_keyboard(uid)
@@ -1383,13 +1344,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _on_startup(app):
-    """
-    بعد از initialize شدن اپ و قبل از شروع polling صدا زده می‌شه (الگوی
-    رسمی post_init در python-telegram-bot). session‌های ذخیره‌شده از اجرای
-    قبلی رو بازیابی می‌کنه (فقط اونایی که فایل‌هاشون هنوز واقعاً روی دیسک
-    هستن) و اگه چیزی برای بازیابی بود، به کاربر مجاز اطلاع می‌ده که کار
-    قبلیش از دست نرفته.
-    """
+    """Restore eligible sessions and notify the configured user."""
     recovered = session_store.recover_sessions()
     if not recovered:
         return
@@ -1427,9 +1382,7 @@ async def _on_error(update, context):
 
 
 def run_telegram_bot():
-    # concurrent_updates=True ضروریه: بدون اون PTB آپدیت‌ها رو یکی‌یکی پردازش می‌کنه و
-    # وقتی دانلود/ارسال داخل یک هندلر await شده، کلیک روی «لغو» تا پایان همون
-    # عملیات پردازش نمی‌شد.
+    # Allow cancellation updates to run while a transfer is active.
     app = (
         ApplicationBuilder()
         .token(TELEGRAM_TOKEN)

@@ -1,7 +1,4 @@
-"""
-تست‌های موتورهای دانلود (yt-dlp / gallery-dl): پارس کیفیت‌ها، دسته‌بندی سایت‌ها،
-و تست یکپارچه با یک سرور HTTP محلی (بدون نیاز به اینترنت).
-"""
+"""Test download engine selection, formats, and media handling."""
 import os
 import sys
 import shutil
@@ -20,7 +17,7 @@ import downloader
 import telegram_bot as tb
 
 
-# ─── _parse_formats ─────────────────────────────────────────────
+# _parse_formats
 
 def _yt_like_info():
     fmts = [
@@ -37,14 +34,14 @@ def _yt_like_info():
 def test_parse_formats_builds_height_selectors_with_audio_merge():
     fm = downloader._parse_formats(_yt_like_info())
     videos = [f for f in fm if f["type"] == "video"]
-    assert [f["height"] for f in videos] == [1080, 720, 360]            # بالا به پایین، بدون storyboard
-    assert videos[0]["selector"] == "bv*[height<=1080]+ba/b[height<=1080]"  # صدا هم ادغام می‌شه
-    assert videos[0]["filesize_mb"] == round(85_000_000 / 1048576, 1)       # ویدیو + صدا
+    assert [f["height"] for f in videos] == [1080, 720, 360]
+    assert videos[0]["selector"] == "bv*[height<=1080]+ba/b[height<=1080]"
+    assert videos[0]["filesize_mb"] == round(85_000_000 / 1048576, 1)
     assert fm[-1]["type"] == "audio" and fm[-1]["format_id"] == "abest"
 
 
 def test_parse_formats_unknown_codec_is_treated_as_video():
-    """باگی که تست یکپارچه گرفت: vcodec=None (نامشخص) نباید یعنی «بدون ویدیو»."""
+    """Treat an unknown codec as a possible video format."""
     fm = downloader._parse_formats({"formats": [{"format_id": "0", "vcodec": None, "acodec": None}]})
     assert [f["format_id"] for f in fm] == ["vbest", "abest"]
 
@@ -62,7 +59,6 @@ def test_callback_data_fits_telegram_limit():
         assert len(f"ytdlp:{uid}:{f['format_id']}".encode()) <= 64
 
 
-# ─── دسته‌بندی سایت‌ها ──────────────────────────────────────────
 
 def test_is_direct_link_ignores_fragment_and_query():
     assert downloader.is_direct_link("https://example.com/a.zip#section")
@@ -78,7 +74,6 @@ def test_gallery_domain_helpers():
     assert not downloader.is_gallery_first("https://www.instagram.com/p/abc/")
 
 
-# ─── هندلر متن و کیبوردها ───────────────────────────────────────
 
 class _Msg:
     def __init__(self, text):
@@ -121,7 +116,7 @@ async def test_handle_text_ignores_plain_text(monkeypatch):
 
 
 def test_inline_keyboards_build_with_real_ptb_style():
-    """باگ اصلی: با PTB<22.7 ساخت دکمه با style= خطا می‌داد."""
+    """Build styled keyboards with the installed Telegram library."""
     for kb in (tb.send_keyboard("1"), tb.more_keyboard("1"), tb.cancel_keyboard("1"), tb.link_cancel_keyboard("1")):
         assert kb is not None
     btn = tb.link_cancel_keyboard("1").inline_keyboard[0][0]
@@ -129,7 +124,7 @@ def test_inline_keyboards_build_with_real_ptb_style():
         assert btn.style == "danger"
 
 
-# ─── تست یکپارچه با سرور محلی (yt-dlp و gallery-dl واقعی) ──────────
+# Exercise both engines against a local HTTP server.
 
 _have_engines = all(importlib.util.find_spec(m) for m in ("yt_dlp", "gallery_dl"))
 _have_ffmpeg = shutil.which("ffmpeg") is not None
@@ -191,7 +186,7 @@ class TestEnginesIntegration:
         assert os.listdir(dl_dir) == []
 
     async def test_max_size_is_enforced_for_ytdlp(self, media_server, dl_dir, monkeypatch):
-        # سقف خیلی کوچیک؛ yt-dlp باید با --max-filesize رد کنه (نه این‌که دیسک رو پر کنه)
+        # Use a tiny size limit to exercise rejection.
         monkeypatch.setattr(downloader, "MAX_SIZE_MB", 0)
         with pytest.raises(Exception):
             await downloader.download_video_from_page("7", f"{media_server}/clip.mp4", "bv*+ba/b")

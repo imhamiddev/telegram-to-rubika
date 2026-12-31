@@ -1,14 +1,4 @@
-"""
-downloader.py — ماژول دانلود برای ربات تلگرام
-
-سه موتور دانلود:
-  • wget       → لینک مستقیم فایل (zip, mp4, pdf, ...)
-  • yt-dlp     → ویدیو/صوت (یوتیوب، اینستاگرام، توییتر/X، تیک‌تاک، ...)
-  • gallery-dl → عکس/گالری/کاروسل (اینستاگرام، توییتر/X، پینترست، ردیت، ...)
-
-الگوی انتخاب موتور (همون الگوی ابزارهای حرفه‌ای مثل Nami/smdl):
-  yt-dlp برای ویدیو، و اگه لینک ویدیو نداشت (پست عکس‌دار) → gallery-dl.
-"""
+"""Download direct files, videos, and galleries."""
 
 import os
 import re
@@ -31,16 +21,14 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
-# ابزارها رو با خود پایتون فعلی (sys.executable -m ...) صدا می‌زنیم، نه از PATH؛
-# این‌طوری اگه ربات با venv اجرا بشه (بدون activate) هم yt-dlp/gallery-dl پیدا می‌شن.
+# Run both engines with the current Python interpreter.
 YTDLP_CMD = [sys.executable, "-m", "yt_dlp"]
 GALLERY_CMD = [sys.executable, "-m", "gallery_dl"]
 
-PROGRESS_INTERVAL = 3.0   # حداقل فاصله‌ی دو آپدیت پیشرفت (ثانیه) — جلوگیری از flood تلگرام
+PROGRESS_INTERVAL = 3.0   # Throttle Telegram progress updates.
 
-# ─── دسته‌بندی سایت‌ها ──────────────────────────────────────────
 
-# سایت‌هایی که yt-dlp بهتره ازشون دانلود کنه (برای تشخیص «لینک مستقیم نیست»)
+# Prefer yt-dlp for video sites.
 YTDLP_DOMAINS = {
     "youtube.com", "youtu.be",
     "instagram.com", "instagr.am",
@@ -57,14 +45,14 @@ YTDLP_DOMAINS = {
     "telewebion.com",
 }
 
-# سایت‌هایی که gallery-dl ازشون عکس/گالری می‌گیره (fallback بعد از yt-dlp)
+# Allow gallery-dl as a fallback on these sites.
 GALLERY_DOMAINS = {
     "instagram.com", "twitter.com", "x.com", "pinterest.com", "pin.it",
     "reddit.com", "tumblr.com", "pixiv.net", "imgur.com", "flickr.com",
     "deviantart.com", "bsky.app", "threads.net", "vsco.co",
 }
 
-# سایت‌هایی که اساساً عکس/گالری‌ان؛ gallery-dl اول، بعد yt-dlp
+# Try gallery-dl first for these sites.
 GALLERY_FIRST_DOMAINS = {"pixiv.net", "deviantart.com", "flickr.com", "tumblr.com", "imgur.com", "vsco.co"}
 
 DIRECT_EXTENSIONS = {
@@ -77,11 +65,11 @@ DIRECT_EXTENSIONS = {
 
 
 class DownloadUserError(Exception):
-    """خطایی که پیامش امنه و مستقیم به کاربر نشون داده می‌شه (حجم زیاد، دیسک پر، ...)."""
+    """A download error safe to show to the user."""
 
 
 class NotVideoError(Exception):
-    """yt-dlp ویدیویی تو این لینک پیدا نکرد (مثلاً پست فقط عکس داره) → می‌شه gallery-dl رو امتحان کرد."""
+    """No video was found, so the gallery engine may be tried."""
 
 
 def _safe_filename(name: str) -> str:
@@ -89,13 +77,10 @@ def _safe_filename(name: str) -> str:
 
 
 def _get_domain(url: str) -> str:
-    """
-    دامنه رو با urllib.parse استخراج می‌کنه تا لینک‌های دارای userinfo
-    (user:pass@host)، پورت (host:8080) یا IPv6 درست پارس بشن.
-    """
+    """Extract the host without credentials or a port."""
     u = url.strip().lower()
     if "://" not in u:
-        u = "http://" + u  # تا urlparse بتونه netloc رو تشخیص بده
+        u = "http://" + u
     host = urlparse(u).hostname or ""
     if host.startswith("www."):
         host = host[4:]
@@ -110,7 +95,7 @@ def is_direct_link(url: str) -> bool:
     domain = _get_domain(url)
     if _domain_in(domain, YTDLP_DOMAINS):
         return False
-    # پسوند رو از path می‌گیریم (نه از کل URL) تا query و #fragment تاثیری نذارن
+    # Ignore URL queries and fragments when checking extensions.
     u = url.strip()
     if "://" not in u:
         u = "http://" + u
@@ -135,13 +120,12 @@ def free_space_mb(path: str = None) -> float:
 
 
 def ensure_free_space(extra_mb: float = 0):
-    """اگه فضای خالی کمتر از (MIN_FREE_MB + extra_mb) باشه Exception می‌ده."""
+    """Require the disk reserve plus any additional space."""
     need = MIN_FREE_MB + extra_mb
     if free_space_mb() < need:
         raise DownloadUserError(f"فضای دیسک سرور کافی نیست (حداقل {need:.0f}MB خالی لازمه).")
 
 
-# ─── آرگومان‌های مشترک yt-dlp / gallery-dl ─────────────────────
 
 def _cookies_args() -> list:
     if COOKIES_FILE and os.path.isfile(COOKIES_FILE):
@@ -154,11 +138,7 @@ def _proxy_args() -> list:
 
 
 def _js_runtime_args() -> list:
-    """
-    یوتیوب برای حل چالش JS به یک runtime بیرونی نیاز داره (+ بسته‌ی yt-dlp-ejs
-    که با yt-dlp[default] نصب می‌شه). deno به‌صورت پیش‌فرض فعاله؛ اگه فقط node
-    داریم صراحتاً فعالش می‌کنیم. با JS_RUNTIME در .env هم می‌شه override کرد.
-    """
+    """Select the JavaScript runtime for YouTube extraction."""
     if JS_RUNTIME:
         return ["--js-runtimes", JS_RUNTIME]
     if shutil.which("deno"):
@@ -234,16 +214,10 @@ def _remove_quietly(*paths):
             pass
 
 
-# ─── دانلود لینک مستقیم (wget) ─────────────────────────────────
 
 async def _kill_if_oversized(proc, save_path: str, max_bytes: int, stop_event: asyncio.Event,
                              cancel_check=None, progress_cb=None):
-    """
-    گزینه‌های محدودکننده‌ی خود wget (مثل --quota) برای دانلود یک فایل تکی اثری
-    ندارن. این تابع به‌صورت موازی هر ۲۰۰ میلی‌ثانیه حجم فایل در حال نوشتن رو
-    چک می‌کنه و اگه از سقف رد بشه (یا کاربر لغو کنه)، پروسه‌ی wget رو می‌کشه.
-    اگه progress_cb داده بشه، هر چند ثانیه حجم فعلی رو گزارش می‌ده.
-    """
+    """Stop wget on cancellation, inactivity, or excess size."""
     last_report = 0.0
     last_size, last_change = -1, time.monotonic()
     try:
@@ -274,7 +248,7 @@ async def download_direct_link(uid: str, url: str, progress_cb=None, cancel_chec
 
     ensure_free_space()
 
-    # ترتیب چهار آرگومان اول ثابته: wget -q -O <save_path>
+    # Tests rely on the position of the wget output argument.
     proc = await asyncio.create_subprocess_exec(
         "wget", "-q", "-O", save_path,
         "--timeout=30", "--tries=3", "--",
@@ -289,7 +263,7 @@ async def download_direct_link(uid: str, url: str, progress_cb=None, cancel_chec
     try:
         _, stderr = await proc.communicate()
     except BaseException:
-        # لغو شدن تسک یا هر خطای دیگه: پروسه‌ی wget رو یتیم نذار
+        # Stop wget before removing its partial output.
         await _stop(proc)
         _remove_quietly(save_path)
         raise
@@ -312,7 +286,6 @@ async def download_direct_link(uid: str, url: str, progress_cb=None, cancel_chec
     return save_path
 
 
-# ─── اطلاعات ویدیو (yt-dlp) ────────────────────────────────────
 
 _NOT_VIDEO_HINTS = (
     "there is no video in this post",
@@ -364,19 +337,14 @@ def _mb(size) -> float:
 
 
 def _parse_formats(info: dict) -> list:
-    """
-    گزینه‌های کیفیت رو می‌سازه. به‌جای استفاده‌ی مستقیم از format_id (که برای
-    یوتیوب معمولاً «فقط ویدیو، بدون صدا» می‌شد)، برای هر ارتفاع یک selector
-    می‌سازیم که بهترین ویدیو تا اون ارتفاع + بهترین صدا رو ادغام می‌کنه.
-    هر آیتم: format_id (کلید کوتاه برای callback_data)، selector (برای -f)، label، ...
-    """
+    """Build quality choices with short Telegram callback IDs."""
     formats = info.get("formats") or []
 
-    heights = {}          # height -> بزرگ‌ترین حجم شناخته‌شده
+    heights = {}
     best_audio_size = 0
     has_video = False
     for f in formats:
-        # None یعنی «نامشخص» (مثلاً extractor عمومی) و فقط "none" صریح یعنی «ندارد»
+        # Treat unknown codecs as available.
         vcodec = f.get("vcodec")
         acodec = f.get("acodec")
         size = f.get("filesize") or f.get("filesize_approx") or 0
@@ -407,7 +375,6 @@ def _parse_formats(info: dict) -> list:
             "height": 9999, "filesize_mb": 0, "has_audio": True, "type": "video",
         })
 
-    # گزینه‌ی صوتی همیشه هست (mp3)
     result.append({
         "format_id": "abest", "selector": "ba/b", "label": "🎵 MP3 (بهترین کیفیت)",
         "height": 0, "filesize_mb": _mb(best_audio_size), "has_audio": True, "type": "audio",
@@ -415,7 +382,6 @@ def _parse_formats(info: dict) -> list:
     return result
 
 
-# ─── دانلود ویدیو/صوت با yt-dlp ────────────────────────────────
 
 def _tag_files(tag: str) -> list:
     return glob.glob(os.path.join(glob.escape(DOWNLOAD_DIR), f"ytdlp_{tag}_*"))
@@ -444,12 +410,11 @@ async def download_video_from_page(
     if audio_only:
         cmd += ["-f", selector, "-x", "--audio-format", "mp3", "--audio-quality", "0"]
     else:
-        # بین گزینه‌های هم‌کیفیت، H.264/AAC رو ترجیح بده (سازگاری بیشتر با پخش‌کننده‌ها)
+        # Prefer H.264 and AAC for playback compatibility.
         cmd += ["-f", selector, "-S", "res,vcodec:h264,acodec:m4a", "--merge-output-format", "mp4"]
     cmd += ["--", url]
 
-    # stderr رو با stdout ادغام می‌کنیم؛ وگرنه اگه yt-dlp زیاد روی stderr بنویسه
-    # و کسی نخونتش، بافر پایپ پر می‌شه و پروسه قفل می‌کنه (deadlock).
+    # Drain both streams through one pipe to avoid deadlocks.
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=(os.name == "posix"),
     )
@@ -475,7 +440,7 @@ async def download_video_from_page(
                         pass
                 continue
             if line in _tag_files(tag) and os.path.isfile(line) and not os.path.islink(line):
-                final_path = line     # خروجی --print after_move:filepath
+                final_path = line     # Path printed by after_move:filepath.
             else:
                 tail.append(line)
                 tail = tail[-8:]
@@ -500,27 +465,22 @@ async def download_video_from_page(
         raise Exception(f"yt-dlp خطا داد:\n{msg}")
 
     if not final_path or not os.path.exists(final_path):
-        # fallback: جدیدترین خروجی کامل با همین tag (بدون فایل‌های موقت)
+        # Fall back to the newest complete output.
         files = [p for p in _tag_files(tag) if os.path.isfile(p) and not os.path.islink(p) and not p.endswith((".part", ".ytdl", ".temp"))]
         if not files:
             raise Exception("فایل دانلود‌شده پیدا نشد!")
         final_path = max(files, key=os.path.getmtime)
 
-    # فایل‌های جانبی احتمالی (مثلاً بخش‌های ادغام‌نشده) رو پاک کن
+    # Remove leftover intermediate files.
     for p in _tag_files(tag):
         if p != final_path:
             _remove_quietly(p)
     return final_path
 
 
-# ─── دانلود عکس/گالری با gallery-dl ────────────────────────────
 
 async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=None) -> list:
-    """
-    عکس/ویدیوهای یک پست (کاروسل اینستاگرام، توییت چندعکسه، پین، ...) رو دانلود
-    می‌کنه و لیست مسیر فایل‌ها (داخل DOWNLOAD_DIR) رو برمی‌گردونه.
-    حداکثر GALLERY_MAX_FILES فایل (تا اگه لینک پروفایل بود، کل اکانت دانلود نشه).
-    """
+    """Download gallery media to uniquely named files."""
     if not gallery_available():
         raise DownloadUserError("gallery-dl نصب نیست (pip install gallery-dl).")
     ensure_free_space()
@@ -544,7 +504,7 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
         shutil.rmtree(out_dir, ignore_errors=True)
         raise
 
-    listed = []   # مسیرهایی که gallery-dl چاپ کرده (به ترتیب دانلود)
+    listed = []   # Track output in download order.
     tail = []
     last_report = 0.0
     try:
@@ -576,7 +536,7 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
         shutil.rmtree(out_dir, ignore_errors=True)
         raise asyncio.CancelledError()
 
-    # ترتیب چاپ‌شده + هر فایل دیگه‌ای که توی پوشه مونده
+    # Keep download order and include any unlisted files.
     on_disk = sorted(
         p for p in glob.glob(os.path.join(glob.escape(out_dir), "*"))
         if os.path.isfile(p) and not os.path.islink(p) and not p.endswith((".part", ".tmp"))
@@ -589,7 +549,6 @@ async def download_gallery(uid: str, url: str, progress_cb=None, cancel_check=No
         detail = "\n".join(tail)[-300:] or "فایلی پیدا نشد."
         raise Exception(f"gallery-dl چیزی دانلود نکرد:\n{detail}")
 
-    # انتقال به DOWNLOAD_DIR با اسم یکتا و حذف پوشه‌ی موقت
     results = []
     try:
         for idx, p in enumerate(ordered, 1):

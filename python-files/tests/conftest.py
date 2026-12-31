@@ -1,17 +1,4 @@
-"""
-conftest.py — تنظیمات مشترک pytest برای این پروژه
-
-این پروژه به کتابخانه‌های خارجی (python-telegram-bot، rubpy، pyrogram،
-jdatetime، pyzipper) وابسته‌ست که نصبشون برای اجرای تست‌های واحد لازم نیست
-(چون این تست‌ها فقط منطق خالص پایتون رو چک می‌کنن، نه ارتباط واقعی با
-تلگرام/روبیکا). برای این‌که تست‌ها بدون نیاز به نصب کامل requirements.txt
-هم قابل اجرا باشن، این فایل قبل از هر import از ماژول‌های پروژه، اگه
-کتابخونه‌ی واقعی نصب نبود، یک نسخه‌ی mock سبک جایگزینش می‌کنه.
-
-اگه کتابخونه‌های واقعی نصب باشن (حالت عادی توسعه، با pip install -r
-requirements.txt)، این فایل هیچ کاری نمی‌کنه و از نسخه‌ی واقعی استفاده
-می‌شه؛ mock فقط زمانی جایگزین می‌شه که import واقعی شکست بخوره.
-"""
+"""Provide shared fixtures and mocks for missing dependencies."""
 
 import os
 import sys
@@ -19,15 +6,14 @@ import types
 import importlib
 import tempfile
 
-# مسیر python-files رو به sys.path اضافه می‌کنیم تا import مستقیم ماژول‌های
-# پروژه (config, telegram_bot, downloader, ...) کار کنه.
+# Allow tests to import the bot modules directly.
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 
 def _install_mock(module_name: str, builder):
-    """اگه ماژول واقعی import نشد، نسخه‌ی mock رو در sys.modules می‌ذاره."""
+    """Install a mock if the dependency cannot be imported."""
     try:
         importlib.import_module(module_name)
     except ImportError:
@@ -35,11 +21,7 @@ def _install_mock(module_name: str, builder):
 
 
 class _FlexibleMock:
-    """
-    جایگزین کلاس‌های PTB مثل InlineKeyboardButton/KeyboardButton که در کد
-    اصلی با آرگومان‌های گوناگون (از جمله style=، api_kwargs=) صدا زده
-    می‌شن. هر آرگومانی رو بدون خطا قبول می‌کنه.
-    """
+    """Accept Telegram button arguments when the library is absent."""
     def __init__(self, *args, **kwargs):
         self.args = args
         self.kwargs = kwargs
@@ -130,22 +112,13 @@ _install_mock("jdatetime", _build_jdatetime_mock)
 _install_mock("pyzipper", _build_pyzipper_mock)
 
 
-# ─── فیکسچرهای مشترک ────────────────────────────────────────────
-# import pytest اختیاریه: خود اجرای عادی تست‌ها (با دستور "pytest") همیشه
-# pytest نصب‌شده رو در دسترس داره، ولی این فایل توسط ابزارهای کمکی دیگه
-# (مثل یک اسکریپت بررسی سریع) هم import می‌شه که لزوماً pytest رو ندارن؛
-# در اون حالت صرفاً از تعریف فیکسچر isolated_env صرف‌نظر می‌کنیم.
+# Keep the test helpers importable without pytest.
 try:
     import pytest
 
     @pytest.fixture
     def isolated_env(tmp_path, monkeypatch):
-        """
-        یک پوشه‌ی موقت و کاملاً ایزوله برای هر تست فراهم می‌کنه (دانلود،
-        دیتابیس آمار، فایل session) تا تست‌ها روی فایل‌های واقعی پروژه اثر
-        نذارن و از هم مستقل باشن. env varهای مربوطه رو هم قبل از import
-        ماژول‌های پروژه ست می‌کنه.
-        """
+        """Set up isolated environment values for a test."""
         monkeypatch.setenv("DOWNLOAD_DIR", str(tmp_path / "downloads"))
         monkeypatch.setenv("ALLOWED_USER_ID", "12345")
         monkeypatch.setenv("TELEGRAM_TOKEN", "fake-token")

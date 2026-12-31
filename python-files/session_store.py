@@ -1,23 +1,4 @@
-"""
-session_store.py — ذخیره‌سازی سبک متادیتای session‌های فعال روی دیسک
-
-چرا این فایل لازمه؟
-همه‌ی session‌های فعال (`_sessions`, `_link_sessions`, ...) در telegram_bot.py
-به‌صورت دیکشنری‌های in-memory نگه داشته می‌شن. اگه ربات کرش کنه یا سرور
-ری‌استارت بشه، همه‌ی این اطلاعات از دست می‌رن — حتی اگه خود فایل‌های
-دانلودشده هنوز سالم روی دیسک باشن. کاربر باید همه‌چیز رو از اول بفرسته.
-
-این ماژول فقط «متادیتای قابل‌ذخیره» (مسیر فایل‌ها، اسم‌ها، وضعیت ارسال،
-شمارنده‌ی retry) رو در یک فایل JSON نگه می‌داره — نه خود آبجکت‌های تلگرام
-(مثل Message) که اصلاً قابل serialize نیستن. با هر تغییر در یک session،
-telegram_bot.py این فایل رو به‌روزرسانی می‌کنه؛ در استارت‌آپ بعدی، اگه
-فایل‌های دانلودشده هنوز روی دیسک باشن، session بازیابی و به کاربر اطلاع
-داده می‌شه که می‌تونه ادامه بده؛ در غیر این صورت پاک می‌شه.
-
-⚠️ این یک persistence کامل و تراکنشی نیست (مثل یک دیتابیس واقعی)؛ صرفاً
-best-effort است — هدف جلوگیری از گم‌شدن کامل کار کاربر در ری‌استارت‌های
-معمولی است، نه تضمین صددرصدی در برابر هر نوع crash.
-"""
+"""Store and recover transfer metadata on disk."""
 
 import os
 import json
@@ -30,11 +11,7 @@ from config import BASE_DIR, DOWNLOAD_DIR
 
 SESSIONS_FILE = os.path.join(BASE_DIR, "active_sessions.json")
 
-# کلیدهایی از یک session که واقعاً قابل serialize و بازیابی هستن.
-# مواردی مثل "pending_forwards" (لیستی از آبجکت Message تلگرام) و
-# "collecting_forwards" عمداً کنار گذاشته می‌شن چون یا قابل ذخیره نیستن یا
-# فقط برای یک پنجره‌ی چند ثانیه‌ای (FORWARD_COLLECT_SECONDS) معتبرن که با
-# ری‌استارت ربات دیگه معنی نداره.
+# Persist recoverable fields and omit transient Telegram objects.
 _PERSISTABLE_KEYS = {
     "files", "waiting", "safe_mode", "zip_only", "password", "pw_fixed", "caption",
     "incomplete", "start_from", "sent", "retries", "part_files",
@@ -46,11 +23,7 @@ def _serialize_session(session: dict) -> dict:
 
 
 def load_all() -> dict:
-    """
-    محتوای فایل ذخیره‌شده رو می‌خونه. اگه فایل نبود یا خراب بود (مثلاً به‌خاطر
-    قطع برق وسط نوشتن)، یک دیکشنری خالی برمی‌گردونه تا ربات به‌جای کرش کردن
-    در استارت‌آپ، صرفاً بدون session‌های قدیمی شروع بشه.
-    """
+    """Read stored sessions or return an empty mapping."""
     if not os.path.exists(SESSIONS_FILE):
         return {}
     try:
@@ -63,11 +36,7 @@ def load_all() -> dict:
 
 
 def save_all(sessions: dict):
-    """
-    همه‌ی session‌های فعال رو (نسخه‌ی قابل‌serialize‌شون) با نوشتن اتمیک
-    (نوشتن در یک فایل موقت و rename) ذخیره می‌کنه، تا اگه دقیقاً وسط نوشتن
-    ربات crash کنه، فایل قبلی خراب نشه (rename در سطح فایل‌سیستم اتمیکه).
-    """
+    """Atomically save recoverable session metadata."""
     tmp_path = None
     try:
         data = {uid: _serialize_session(s) for uid, s in sessions.items()}
@@ -91,7 +60,7 @@ def save_all(sessions: dict):
 
 
 def clear():
-    """فایل ذخیره‌شده رو پاک می‌کنه (مثلاً وقتی همه‌ی session‌ها خالی شدن)."""
+    """Remove the recovery file."""
     try:
         if os.path.exists(SESSIONS_FILE):
             os.remove(SESSIONS_FILE)

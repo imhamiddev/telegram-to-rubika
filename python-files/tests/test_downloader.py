@@ -1,6 +1,4 @@
-"""
-تست‌های downloader.py — تشخیص دامنه، تشخیص لینک مستقیم، و محدودیت حجم دانلود.
-"""
+"""Test URL classification, filenames, and download limits."""
 import os
 import sys
 import asyncio
@@ -10,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import downloader
 
 
-# ─── _get_domain ────────────────────────────────────────────────
+# _get_domain
 
 def test_get_domain_simple_https():
     assert downloader._get_domain("https://www.youtube.com/watch?v=abc") == "youtube.com"
@@ -21,17 +19,12 @@ def test_get_domain_strips_www():
 
 
 def test_get_domain_with_port():
-    """
-    قبل از استفاده از urllib.parse، regex قدیمی پورت رو هم بخشی از دامنه
-    حساب می‌کرد (مثلاً 'x.com:443' به‌جای 'x.com').
-    """
+    """Extract the host without its port."""
     assert downloader._get_domain("https://x.com:443/status/123") == "x.com"
 
 
 def test_get_domain_with_userinfo():
-    """
-    لینک‌های حاوی user:pass@host باید فقط host رو برگردونن، نه کل authority.
-    """
+    """Extract the host without URL credentials."""
     assert downloader._get_domain("http://user:pass@instagram.com/reel/xyz") == "instagram.com"
 
 
@@ -47,7 +40,7 @@ def test_get_domain_empty_string():
     assert downloader._get_domain("") == ""
 
 
-# ─── is_direct_link ─────────────────────────────────────────────
+# is_direct_link
 
 def test_is_direct_link_known_ytdlp_domain_is_false():
     assert downloader.is_direct_link("https://www.youtube.com/watch?v=abc") is False
@@ -67,7 +60,7 @@ def test_is_direct_link_unknown_domain_no_extension_is_false():
     assert downloader.is_direct_link("https://example.com/some/page") is False
 
 
-# ─── _safe_filename ─────────────────────────────────────────────
+# _safe_filename
 
 def test_safe_filename_replaces_unsafe_chars():
     assert downloader._safe_filename("my file!@#.mp4") == "my_file___.mp4"
@@ -77,13 +70,13 @@ def test_safe_filename_keeps_safe_chars():
     assert downloader._safe_filename("file-name_v2.final.mp4") == "file-name_v2.final.mp4"
 
 
-# ─── _kill_if_oversized ──────────────────────────────────────────
+# _kill_if_oversized
 
 async def test_kill_if_oversized_kills_process_exceeding_limit(tmp_path):
     save_path = str(tmp_path / "output.bin")
     max_bytes = 2 * 1024 * 1024  # 2MB
 
-    # پروسه‌ای که کندتر و کنترل‌شده فایل رو می‌نویسه: هر بار ۱MB، تا ۵۰MB
+    # Write slowly so the watcher can stop the process.
     writer_script = str(tmp_path / "writer.py")
     with open(writer_script, "w") as f:
         f.write(
@@ -106,9 +99,8 @@ async def test_kill_if_oversized_kills_process_exceeding_limit(tmp_path):
     watcher.cancel()
 
     final_size = os.path.getsize(save_path)
-    # باید خیلی زودتر از رسیدن به ۵۰MB متوقف شده باشه
     assert final_size < 10 * 1024 * 1024
-    assert proc.returncode != 0  # با kill، returncode صفر نیست
+    assert proc.returncode != 0
 
 
 async def test_kill_if_oversized_does_not_kill_small_download(tmp_path):
@@ -121,7 +113,7 @@ async def test_kill_if_oversized_does_not_kill_small_download(tmp_path):
             "import sys, time\n"
             "path = sys.argv[1]\n"
             "with open(path, 'wb') as fh:\n"
-            "    for _ in range(2):\n"  # فقط ۲MB - زیر سقف
+            "    for _ in range(2):\n"
             "        fh.write(b'A' * (1024*1024))\n"
             "        fh.flush()\n"
             "        time.sleep(0.05)\n"
@@ -136,11 +128,10 @@ async def test_kill_if_oversized_does_not_kill_small_download(tmp_path):
     stop_event.set()
     watcher.cancel()
 
-    assert proc.returncode == 0  # طبیعی تموم شده، نه kill شده
+    assert proc.returncode == 0
     assert 1.9 * 1024 * 1024 < os.path.getsize(save_path) < 2.1 * 1024 * 1024
 
 
-# ─── download_direct_link (با جایگزینی wget با یک اسکریپت کنترل‌شده) ──
 
 async def test_download_direct_link_raises_clear_error_when_oversized(tmp_path, monkeypatch):
     import config
@@ -176,7 +167,6 @@ async def test_download_direct_link_raises_clear_error_when_oversized(tmp_path, 
         assert "حجم فایل" in str(e)
     assert raised, "باید به‌خاطر عبور از سقف حجم Exception پرتاب می‌شد"
 
-    # فایل ناقص باید پاک شده باشه
     leftover = [f for f in os.listdir(tmp_path) if f.startswith("link_uid1_")]
     assert leftover == []
 
@@ -191,7 +181,7 @@ async def test_download_direct_link_succeeds_for_small_file(tmp_path, monkeypatc
             "import sys\n"
             "path = sys.argv[1]\n"
             "with open(path, 'wb') as fh:\n"
-            "    fh.write(b'A' * (1024*1024))\n"  # 1MB - زیر سقف
+            "    fh.write(b'A' * (1024*1024))\n"
         )
 
     orig_exec = asyncio.create_subprocess_exec
